@@ -1,0 +1,11 @@
+version: "2"
+authtoken: 3DOnVgcdwqSZm9aodXPNNtDNIqZ_82SDxPMTBiCMBSXrZNQHY  # 建议填上，避免一些限制，不填有时也能用，填上更稳
+tunnels:
+  web:
+    proto: http
+    addr: 5500
+    inspect: false
+  signaling:
+    proto: http
+    addr: 8080
+    inspect: false

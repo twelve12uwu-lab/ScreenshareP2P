@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>屏幕共享示例 - 实时帧率版</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      min-height: 100vh;
+      margin: 0;
+      background: #f0f2f5;
+    }
+    button {
+      padding: 12px 24px;
+      font-size: 16px;
+      cursor: pointer;
+      border: none;
+      border-radius: 6px;
+      background: #0078d4;
+      color: #fff;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.12);
+    }
+    .status {
+      margin-bottom: 16px;
+      font-weight: bold;
+      color: #333;
+    }
+    .controls {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 12px;
+      margin-bottom: 16px;
+    }
+    button:disabled {
+      background: #999;
+      cursor: not-allowed;
+    }
+    .button-row {
+      display: flex;
+      gap: 12px;
+      margin-top: 16px;
+    }
+    video {
+      margin-top: 24px;
+      width: 90vw;
+      max-width: 960px;
+      height: auto;
+      border: 2px solid #ccc;
+      border-radius: 8px;
+      background: #000;
+    }
+    #localVideo {
+      position: fixed;
+      bottom: 20px;
+      right: 20px;
+      width: 320px;
+      height: auto;
+      border: 2px solid #0078d4;
+      border-radius: 8px;
+      background: #000;
+      z-index: 100;
+    }
+    .debug {
+      font-size: 12px;
+      color: #666;
+      margin-top: 10px;
+      max-width: 600px;
+      word-break: break-all;
+      background: #1e1e1e;
+      color: #0f0;
+      padding: 10px;
+      border-radius: 5px;
+      font-family: monospace;
+      height: 150px;
+      overflow-y: auto;
+    }
+  </style>
+</head>
+<body>
+  <div class="status">
+    <p id="statusText">状态: 未连接</p>
+  </div>
+  <div class="controls">
+    <label>
+      房间ID：
+      <input type="text" id="roomIdInput" placeholder="输入房间ID" value="room1">
+    </label>
+    <label>
+      分辨率：
+      <select id="resolutionSelect">
+        <option value="640x480">480p</option>
+        <option value="1280x720" selected>720p</option>
+        <option value="1920x1080">1080p</option>
+      </select>
+    </label>
+    <label>
+      帧率：
+      <select id="framerateSelect">
+        <option value="15">15fps</option>
+        <option value="30" selected>30fps</option>
+        <option value="60">60fps</option>
+      </select>
+    </label>
+  </div>
+  <div class="button-row">
+    <button id="createRoomBtn">创建房间（共享屏幕）</button>
+    <button id="joinRoomBtn">加入房间（观看）</button>
+    <button id="stopBtn" disabled>结束共享</button>
+  </div>
+  <video id="screenVideo" autoplay playsinline controls></video>
+  <video id="localVideo" autoplay playsinline muted style="display:none;"></video>
+  <div class="debug" id="debugInfo"></div>
+
+  <script>
+    const createRoomBtn = document.getElementById('createRoomBtn');
+    const joinRoomBtn = document.getElementById('joinRoomBtn');
+    const stopBtn = document.getElementById('stopBtn');
+    const screenVideo = document.getElementById('screenVideo');
+    const localVideo = document.getElementById('localVideo');
+    const resolutionSelect = document.getElementById('resolutionSelect');
+    const framerateSelect = document.getElementById('framerateSelect');
+    const roomIdInput = document.getElementById('roomIdInput');
+    const statusText = document.getElementById('statusText');
+    const debugInfo = document.getElementById('debugInfo');
+
+    let ws = null;
+    let peerConnection = null;
+    let localStream = null;
+    let isInitiator = false;
+    let statsInterval = null; // 统计定时器
+
+    // 添加调试日志
+    function debugLog(msg) {
+      const timestamp = new Date().toLocaleTimeString();
+      debugInfo.innerHTML += `[${timestamp}] ${msg}<br>`;
+      debugInfo.scrollTop = debugInfo.scrollHeight;
+      console.log(msg);
+    }
+
+    function updateStatus(message) {
+      statusText.textContent = `状态: ${message}`;
+      debugLog(message);
+    }
+
+    function parseResolution(value) {
+      const [width, height] = value.split('x').map(Number);
+      return { width, height };
+    }
+
+    function getSelectedQuality() {
+      const resolution = parseResolution(resolutionSelect.value);
+      return {
+        width: { ideal: resolution.width, max: resolution.width },
+        height: { ideal: resolution.height, max: resolution.height },
+        frameRate: { ideal: Number(framerateSelect.value), max: Number(framerateSelect.value) }
+      };
+    }
+
+    function updateButtons(isConnected) {
+      createRoomBtn.disabled = isConnected;
+      joinRoomBtn.disabled = isConnected;
+      stopBtn.disabled = !isConnected;
+    }
+
+    function stopSharing() {
+      debugLog('停止共享...');
+      
+      // 清除统计定时器
+      if (statsInterval) {
+        clearInterval(statsInterval);
+        statsInterval = null;
+      }
+      
+      if (localStream) {
+        localStream.getTracks().forEach(track => track.stop());
+        localStream = null;
+      }
+      if (peerConnection) {
+        peerConnection.close();
+        peerConnection = null;
+      }
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        if (isInitiator) {
+          ws.send(JSON.stringify({
+            type: 'stop',
+            roomId: roomIdInput.value
+          }));
+        }
+        ws.close();
+      }
+      screenVideo.srcObject = null;
+      localVideo.srcObject = null;
+      localVideo.style.display = 'none';
+      updateButtons(false);
+      updateStatus('共享已结束');
+    }
+
+    function connectWebSocket() {
+    return new Promise((resolve, reject) => {
+        // 注意：这里改成 wss:// 协议
+        const wsUrl = `wss://nasty-spies-push.loca.lt`;  // 自动适配当前域名
+        
+        debugLog(`连接WebSocket: ${wsUrl}`);
+        
+        // 关键修复：添加 ngrok 需要的安全头
+        const wsOptions = {
+            headers: {
+                'ngrok-skip-browser-warning': 'true'
+            }
+        };
+        
+        ws = new WebSocket(wsUrl);
+        
+        // 可选：如果连接失败，尝试另一个地址
+        let reconnectAttempts = 0;
+        ws.onopen = () => {
+            debugLog('WebSocket连接成功');
+            const roomId = roomIdInput.value;
+            ws.send(JSON.stringify({ type: 'join', roomId }));
+            updateStatus(`已加入房间 ${roomId}`);
+            resolve();
+        };
+        
+        ws.onerror = (error) => {
+            debugLog(`WebSocket错误: ${error}`);
+            // 如果连接失败，尝试使用绝对地址
+            if (reconnectAttempts === 0) {
+                reconnectAttempts++;
+                debugLog('尝试使用绝对地址重新连接...');
+                const absoluteUrl = `wss://${window.location.hostname}:8080`;
+                ws = new WebSocket(absoluteUrl);
+                setTimeout(() => {
+                    if (ws.readyState !== WebSocket.OPEN) {
+                        debugLog('二次连接失败');
+                        reject(new Error('WebSocket连接失败'));
+                    }
+                }, 3000);
+            } else {
+                reject(error);
+            }
+        };
+        
+        ws.onclose = () => {
+            debugLog('WebSocket连接关闭');
+            if (peerConnection) {
+                stopSharing();
+            }
+        };
+    });
+}
+
+    function handleMessage(message) {
+      if (message.type === 'offer') {
+        debugLog('处理offer');
+        handleOffer(message);
+      } else if (message.type === 'answer') {
+        debugLog('处理answer');
+        handleAnswer(message);
+      } else if (message.type === 'candidate') {
+        debugLog('处理ICE候选');
+        handleCandidate(message);
+      } else if (message.type === 'stop') {
+        debugLog('收到停止信号');
+        handleStop(message);
+      }
+    }
+
+    // ========== 实时帧率统计 ==========
+    let statsLastBytes = 0;
+    let statsLastFrames = 0;
+    let statsLastTimestamp = 0;
+
+    function startRealTimeStats() {
+      // 清除之前的定时器
+      if (statsInterval) {
+        clearInterval(statsInterval);
+      }
+      
+      statsInterval = setInterval(async () => {
+        if (!peerConnection || peerConnection.connectionState !== 'connected') {
+          return;
+        }
+        
+        try {
+          const stats = await peerConnection.getStats();
+          
+          for (const stat of stats.values()) {
+            // 找到视频接收流
+            if (stat.type === 'inbound-rtp' && stat.kind === 'video') {
+              const now = Date.now();
+              const timeDelta = (now - statsLastTimestamp) / 1000;
+              
+              if (statsLastTimestamp > 0 && timeDelta > 0) {
+                // 实时码率 (kbps)
+                const bitrate = ((stat.bytesReceived - statsLastBytes) * 8 / 1024 / timeDelta).toFixed(0);
+                
+                // 实时帧率 (fps)
+                const fps = ((stat.framesDecoded - statsLastFrames) / timeDelta).toFixed(1);
+                
+                // 丢包率
+                const totalPackets = stat.packetsReceived + (stat.packetsLost || 0);
+                const lossRate = totalPackets > 0 ? ((stat.packetsLost || 0) / totalPackets * 100).toFixed(1) : 0;
+                
+                debugLog(`📊 ${bitrate} kbps | 🎬 ${fps} fps | 📐 ${stat.frameWidth || '?'}x${stat.frameHeight || '?'} | 📦 丢包 ${lossRate}%`);
+              }
+              
+              statsLastBytes = stat.bytesReceived;
+              statsLastFrames = stat.framesDecoded;
+              statsLastTimestamp = now;
+              break;
+            }
+          }
+        } catch (err) {
+          // 忽略统计错误
+        }
+      }, 1000); // 每秒更新一次
+    }
+
+    async function createPeerConnection() {
+      debugLog('创建RTCPeerConnection');
+      peerConnection = new RTCPeerConnection(config);
+      
+      // ICE候选收集
+      peerConnection.onicecandidate = (event) => {
+        if (event.candidate) {
+          debugLog(`ICE候选收集到: ${event.candidate.candidate.substring(0, 50)}...`);
+          if (ws && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({
+              type: 'candidate',
+              candidate: event.candidate,
+              roomId: roomIdInput.value
+            }));
+          }
+        } else {
+          debugLog('ICE候选收集完成');
+        }
+      };
+      
+      // 接收远程流
+      peerConnection.ontrack = (event) => {
+        debugLog(`收到远程track: ${event.track.kind}`);
+        if (event.streams[0]) {
+          screenVideo.srcObject = event.streams[0];
+          updateStatus('✓ 正在观看对方屏幕');
+          debugLog('视频流已设置到screenVideo');
+        }
+      };
+      
+      // 连接状态变化
+      peerConnection.onconnectionstatechange = () => {
+        const state = peerConnection.connectionState;
+        updateStatus(`连接状态: ${state}`);
+        debugLog(`RTCPeerConnection状态: ${state}`);
+        
+        if (state === 'connected') {
+          updateStatus('✓ P2P连接成功！');
+          // 启动实时统计
+          startRealTimeStats();
+        } else if (state === 'failed') {
+          debugLog('连接失败，可能原因：网络问题、防火墙阻止');
+          updateStatus('连接失败，请检查网络');
+        } else if (state === 'disconnected' || state === 'closed') {
+          // 连接断开时清除定时器
+          if (statsInterval) {
+            clearInterval(statsInterval);
+            statsInterval = null;
+          }
+        }
+      };
+      
+      peerConnection.oniceconnectionstatechange = () => {
+        debugLog(`ICE连接状态: ${peerConnection.iceConnectionState}`);
+      };
+      
+      return peerConnection;
+    }
+
+    async function createRoom() {
+      debugLog('====== 开始创建房间（作为共享端） ======');
+      isInitiator = true;
+      
+      try {
+        // 1. 先获取屏幕流
+        const quality = getSelectedQuality();
+        const constraints = {
+          video: {
+            width: { ideal: quality.width.ideal, max: 1920 },
+            height: { ideal: quality.height.ideal, max: 1080 },
+            frameRate: { ideal: quality.frameRate.ideal, max: 60 }
+          },
+          audio: false
+        };
+        
+        debugLog(`请求屏幕共享，约束: ${JSON.stringify(constraints)}`);
+        localStream = await navigator.mediaDevices.getDisplayMedia(constraints);
+        
+        if (!localStream || localStream.getVideoTracks().length === 0) {
+          throw new Error('无法获取屏幕流');
+        }
+        
+        debugLog(`屏幕流获取成功，track: ${localStream.getVideoTracks()[0].label}`);
+        
+        // 显示本地预览
+        localVideo.srcObject = localStream;
+        localVideo.style.display = 'block';
+        
+        // 监听用户停止共享（点击系统停止按钮）
+        localStream.getVideoTracks()[0].onended = () => {
+          debugLog('用户通过系统按钮停止了共享');
+          stopSharing();
+        };
+        
+        // 2. 连接WebSocket
+        await connectWebSocket();
+        
+        // 3. 创建PeerConnection并添加track
+        await createPeerConnection();
+        
+        localStream.getTracks().forEach(track => {
+          debugLog(`添加track到PeerConnection: ${track.kind}`);
+          peerConnection.addTrack(track, localStream);
+        });
+        
+        // 4. 创建Offer
+        debugLog('创建Offer...');
+        const offer = await peerConnection.createOffer({
+          offerToReceiveVideo: false,
+          offerToReceiveAudio: false
+        });
+        
+        debugLog(`Offer创建成功，SDP长度: ${offer.sdp.length}`);
+        await peerConnection.setLocalDescription(offer);
+        debugLog('LocalDescription设置成功');
+        
+        // 5. 发送Offer
+        ws.send(JSON.stringify({
+          type: 'offer',
+          sdp: offer.sdp,
+          roomId: roomIdInput.value
+        }));
+        debugLog('Offer已发送');
+        
+        updateButtons(true);
+        updateStatus('等待观看者加入...');
+        
+      } catch (error) {
+        console.error('创建房间失败:', error);
+        debugLog(`创建房间失败: ${error.message}`);
+        updateStatus(`失败: ${error.message}`);
+        stopSharing();
+      }
+    }
+
+    async function joinRoom() {
+      debugLog('====== 开始加入房间（作为观看端） ======');
+      isInitiator = false;
+      
+      try {
+        // 1. 连接WebSocket
+        await connectWebSocket();
+        
+        // 2. 创建PeerConnection（不添加任何track，只接收）
+        await createPeerConnection();
+        
+        updateButtons(true);
+        updateStatus('已加入房间，等待共享者...');
+        
+        // 设置一个超时提示
+        setTimeout(() => {
+          if (peerConnection && peerConnection.connectionState === 'new') {
+            updateStatus('等待中... 请确保共享者已创建房间');
+          }
+        }, 3000);
+        
+      } catch (error) {
+        console.error('加入房间失败:', error);
+        debugLog(`加入房间失败: ${error.message}`);
+        stopSharing();
+      }
+    }
+
+    async function handleOffer(message) {
+      debugLog(`收到Offer，isInitiator=${isInitiator}`);
+      
+      if (isInitiator) {
+        debugLog('自己是发起方，忽略自己的offer');
+        return;
+      }
+      
+      try {
+        if (!peerConnection) {
+          debugLog('peerConnection不存在，重新创建');
+          await createPeerConnection();
+        }
+        
+        debugLog('设置远程描述...');
+        await peerConnection.setRemoteDescription(new RTCSessionDescription({
+          type: 'offer',
+          sdp: message.sdp
+        }));
+        debugLog('远程描述设置成功');
+        
+        debugLog('创建Answer...');
+        const answer = await peerConnection.createAnswer();
+        debugLog('Answer创建成功');
+        
+        await peerConnection.setLocalDescription(answer);
+        debugLog('本地描述设置成功');
+        
+        ws.send(JSON.stringify({
+          type: 'answer',
+          sdp: answer.sdp,
+          roomId: roomIdInput.value
+        }));
+        debugLog('Answer已发送');
+        
+      } catch (error) {
+        console.error('处理Offer失败:', error);
+        debugLog(`处理Offer失败: ${error.message}`);
+      }
+    }
+
+    async function handleAnswer(message) {
+      debugLog(`收到Answer，isInitiator=${isInitiator}`);
+      
+      if (!isInitiator) {
+        debugLog('自己不是发起方，忽略answer');
+        return;
+      }
+      
+      try {
+        if (!peerConnection) {
+          debugLog('peerConnection不存在');
+          return;
+        }
+        
+        debugLog('设置远程描述...');
+        await peerConnection.setRemoteDescription(new RTCSessionDescription({
+          type: 'answer',
+          sdp: message.sdp
+        }));
+        debugLog('远程描述设置成功');
+        
+      } catch (error) {
+        console.error('处理Answer失败:', error);
+        debugLog(`处理Answer失败: ${error.message}`);
+      }
+    }
+
+    async function handleCandidate(message) {
+      if (!peerConnection) {
+        debugLog('peerConnection不存在，忽略ICE候选');
+        return;
+      }
+      
+      try {
+        debugLog(`添加ICE候选: ${message.candidate.candidate ? message.candidate.candidate.substring(0, 50) : 'null'}...`);
+        await peerConnection.addIceCandidate(new RTCIceCandidate(message.candidate));
+        debugLog('ICE候选添加成功');
+      } catch (error) {
+        console.error('添加ICE候选失败:', error);
+        debugLog(`添加ICE候选失败: ${error.message}`);
+      }
+    }
+
+    function handleStop(message) {
+      debugLog('收到停止共享信号');
+      updateStatus('共享方已结束共享');
+      stopSharing();
+    }
+
+    // 事件绑定
+    createRoomBtn.addEventListener('click', createRoom);
+    joinRoomBtn.addEventListener('click', joinRoom);
+    stopBtn.addEventListener('click', stopSharing);
+    
+    // ICE服务器配置（包含TURN解决NAT问题）
+    const config = {
+      iceServers: [
+        { urls: 'stun:stun.l.google.com:19302' },
+        { urls: 'stun:stun1.l.google.com:19302' },
+        { urls: 'stun:stun2.l.google.com:19302' },
+        {
+          urls: 'turn:openrelay.metered.ca:80',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        },
+        {
+          urls: 'turn:openrelay.metered.ca:443',
+          username: 'openrelayproject',
+          credential: 'openrelayproject'
+        }
+      ]
+    };
+    
+    debugLog('页面加载完成，等待操作');
+  </script>
+</body>
+</html>

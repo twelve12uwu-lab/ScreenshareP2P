@@ -1,0 +1,16 @@
+{
+  "name": "webrtc-signaling",
+  "version": "1.0.0",
+  "description": "Simple WebRTC signaling server",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "ws": "^8.20.0"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "commonjs"
+}
